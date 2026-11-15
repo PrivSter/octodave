@@ -19,6 +19,15 @@ Dave's own dashboard for Octopus Energy's **Agile Octopus** tariff, in two versi
 - **History** (7, 30 or 90 days, up to now: half-hours since Octopus's last settled reading come from the Home Mini and are marked as estimates): usage, cost, average price, the 4–7pm peak, a "shift your peak use" savings slider, a day view (click or tap a day for its half-hours, prices and band mix), the most expensive evenings, a half-hourly heatmap, insights (your always-on use and what it costs, and your busiest hour of the day), and what the same usage would have cost on Flexible, Tracker and a 12-month fix (tick a box to add tariffs that need extra equipment, such as Cosy for heat pumps or Snug for storage heaters, each labelled with what it needs).
 - CSV export of the half-hourly history.
 
+## Other tariffs (1.24)
+
+It also works for Octopus customers on other single-rate tariffs; a friend of Dave's with an electric car (Go or Intelligent Go) uses the iPhone version. Costs, history, today so far and live readings always use the tariff on the account. The app works out the type:
+- **Agile**: everything above.
+- **Time of use** (Go, Intelligent Go, Cosy and the like, where the price changes during the day): everything except the Agile-only wording. Agile is added to the comparison.
+- **Flat** (Flexible, fixes, Tracker): Prices ahead, price bands and the move-your-use estimate are hidden, the price line says the rate is the same all day, and Agile is added to the comparison.
+- **Two-rate meters** (Economy 7) aren't supported yet and get a message saying so.
+- Intelligent Octopus Go's extra smart-charging slots outside the fixed off-peak hours are charged at the off-peak rate by Octopus, but OctoDave doesn't know about them yet, so those half-hours are priced at the normal rate.
+
 ## Setup details needed
 
 From the Octopus account, under Personal details › API access: the API key (`sk_live_…`), the electricity MPAN, the meter serial number and the account number (`A-1234ABCD`). The Home Mini device ID is optional; it's found from the account automatically.

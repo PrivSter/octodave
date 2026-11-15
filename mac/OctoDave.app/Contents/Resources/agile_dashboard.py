@@ -43,7 +43,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_NAME = "OctoDave"
-VERSION = "1.23"
+VERSION = "1.24"
 
 # Octopus documents api.octopus.energy as the API host. The account page's own
 # examples use api.oegb-kraken.energy, so that is kept as a fallback if the
@@ -364,6 +364,8 @@ class RateTable:
         self.starts = [i[0] for i in items]
         self.ends = [i[1] for i in items]
         self.values = [i[2] for i in items]
+        # Open-ended rates, the fallback between timed periods (a base rate published without an end date).
+        self.open = [i for i in items if i[1] == float("inf")]
 
     def __bool__(self):
         return bool(self.values)
@@ -372,6 +374,9 @@ class RateTable:
         i = bisect.bisect_right(self.starts, t) - 1
         if i >= 0 and t < self.ends[i]:
             return self.values[i]
+        for start, _, value in reversed(self.open):
+            if start <= t:
+                return value
         return None
 
     def nearest(self, t):
@@ -387,7 +392,14 @@ def tariff_to_product(tariff_code):
     return "-".join(parts[2:-1])
 
 
+TWO_RATE_MSG = ("Your meter is on a two-rate (day and night) tariff such as Economy 7. "
+                "OctoDave can't price two-rate meters yet.")
+
+
 def fetch_rates(octo, tariff_code, kind, t0, t1):
+    # Two-rate meters (Economy 7 and the like) have day and night registers with no half-hourly unit rates.
+    if tariff_code.upper().startswith("E-2R-"):
+        raise ApiError(TWO_RATE_MSG, 400)
     product = tariff_to_product(tariff_code)
     path = "/v1/products/%s/electricity-tariffs/%s/%s/" % (product, tariff_code, kind)
     rows = octo.get_all(path, {"period_from": iso_utc(t0), "period_to": iso_utc(t1), "page_size": 1500})
@@ -891,13 +903,18 @@ class App:
             "actual": True,
         }]
 
-        picks, _ = pick_comparison_products(self.products()) if compare else ([], None)
+        picks, agile = pick_comparison_products(self.products()) if compare else ([], None)
         picks = [(label, product, None) for label, product in picks]
+        # Not on Agile now: show what Agile would have cost too.
+        if compare and agile and "AGILE" not in (history[-1]["code"] if history else "").upper():
+            picks.insert(0, ("Agile Octopus", agile, None))
         if compare and equip:
             picks += pick_equipment_products(self.products())
         for label, product, needs in picks:
             try:
                 code, full_name = region_tariff_code(octo, product["code"], cfg["region"])
+                if any(h["code"] == code for h in history):
+                    continue  # already shown as Your tariff
                 units = fetch_rates(octo, code, "standard-unit-rates", t0, t1)
                 standing = fetch_rates(octo, code, "standing-charges", t0, t1)
                 energy = 0.0
@@ -1154,8 +1171,18 @@ class App:
                 and self.ahead_cache[1]["from"] == midnight * 1000):
             return self.ahead_cache[1]
         code = self._tariff_at(now)
-        table = fetch_rates(self.octo, code, "standard-unit-rates", midnight, now - now % 1800 + 48 * 3600)
-        slots = [[st * 1000, v] for st, v in zip(table.starts, table.values) if st >= midnight]
+        slot = now - now % 1800
+        table = fetch_rates(self.octo, code, "standard-unit-rates", midnight, slot + 48 * 3600)
+        # One price per half-hour. Agile publishes half-hours; other tariffs publish longer periods (a flat
+        # rate may be one open-ended row), so step through them up to the end of tomorrow at most.
+        end_tomorrow = int((datetime.fromtimestamp(midnight) + timedelta(days=2)).timestamp())
+        last_end = table.ends[-1] if table else midnight
+        end = min(slot + 48 * 3600, end_tomorrow, last_end)
+        slots = []
+        for t in range(midnight, int(end), 1800):
+            v = table.at(t)
+            if v is not None:
+                slots.append([t * 1000, v])
         out = {"code": code, "from": midnight * 1000, "slots": slots}
         self.ahead_cache = (time.time(), out)
         return out
@@ -1692,7 +1719,7 @@ details.workings dt { color: var(--muted); } details.workings dd { margin: 0; fo
       <div class="field">
         <label for="f-account">Account number <span class="muted">(recommended)</span></label>
         <input id="f-account" name="account" spellcheck="false" placeholder="A-1234ABCD">
-        <span class="hint">Needed for live Home Mini readings, and to price your history at the exact Agile version you were on.</span>
+        <span class="hint">Needed for live Home Mini readings, and to read which tariff you're on. Without it, OctoDave assumes Agile Octopus.</span>
       </div>
       <div class="field">
         <label for="f-device">Home Mini device ID <span class="muted">(optional)</span></label>
@@ -1730,12 +1757,12 @@ details.workings dt { color: var(--muted); } details.workings dd { margin: 0; fo
       <p class="notice" id="liveNote" hidden></p>
     </section>
 
-    <section class="panel" aria-labelledby="aheadTitle">
+    <section class="panel" id="aheadPanel" aria-labelledby="aheadTitle">
       <div class="panel-head">
         <h2 id="aheadTitle">Prices ahead</h2>
         <span class="muted small" id="aheadSpan"></span>
       </div>
-      <div class="chart" id="aheadChart"><span class="loading">Fetching Agile prices…</span></div>
+      <div class="chart" id="aheadChart"><span class="loading">Fetching prices…</span></div>
       <div class="legend" id="aheadLegend"></div>
       <p class="readout muted" id="aheadReadout">Click a bar to see its price.</p>
       <div class="best">
@@ -1785,7 +1812,7 @@ details.workings dt { color: var(--muted); } details.workings dd { margin: 0; fo
         <span class="muted small">Your Octopus statements against your half-hourly readings</span>
       </div>
       <div id="bcBody">
-        <p class="muted small" style="margin:0 0 8px">Gets your recent statements from Octopus and checks each one against your meter readings at your Agile prices. Also shows your balance, direct debit and the billing address Octopus has, and anything used since your last bill that hasn't been billed.</p>
+        <p class="muted small" style="margin:0 0 8px">Gets your recent statements from Octopus and checks each one against your meter readings at your tariff's prices. Also shows your balance, direct debit and the billing address Octopus has, and anything used since your last bill that hasn't been billed.</p>
         <button type="button" class="btn" id="bcLoad">Check my bills</button>
       </div>
     </section>
@@ -1793,12 +1820,12 @@ details.workings dt { color: var(--muted); } details.workings dd { margin: 0; fo
     <section class="panel" aria-labelledby="peakTitle">
       <div class="panel-head">
         <h2 id="peakTitle">The 4–7pm peak</h2>
-        <span class="muted small">Agile prices are highest between 16:00 and 19:00</span>
+        <span class="muted small" id="peakNote">Agile is dearest 16:00–19:00</span>
       </div>
       <div class="legend"><span><i style="background:var(--peak)"></i>4–7pm</span><span><i style="background:var(--off)"></i>Rest of the day</span><span>Daily energy cost, excluding standing charge</span></div>
       <div class="chart" id="dailyChart"></div>
       <p class="readout muted" id="dailyReadout">Click a day to see its half-hours.</p>
-      <div class="sim">
+      <div class="sim" id="shiftBox">
         <div>
           <label for="shift"><b>If you moved <span id="shiftPct" class="num">50%</span> of your 4–7pm use</b> to the cheapest half-hours of the same day</label>
           <input id="shift" type="range" min="0" max="100" step="5" value="50">
@@ -1830,7 +1857,7 @@ details.workings dt { color: var(--muted); } details.workings dd { margin: 0; fo
       <p class="readout muted" id="dayReadout"></p>
     </section>
 
-    <section class="panel" aria-labelledby="bandsTitle">
+    <section class="panel" id="bandsPanel" aria-labelledby="bandsTitle">
       <div class="panel-head">
         <h2 id="bandsTitle">Price bands</h2>
         <span class="muted small" id="bandsRule"></span>
@@ -2156,6 +2183,11 @@ function renderAll() {
   tile("Average price", pence(totalKwh ? energy / totalKwh : null) + "/kWh", "Energy only, before standing charge");
   tile("Spent 4–7pm", pounds(peakCost), Math.round(energy ? (peakCost / energy) * 100 : 0) + "% of energy cost for " + Math.round(totalKwh ? (peakKwh / totalKwh) * 100 : 0) + "% of use", "peak");
 
+  state.histKind = historyKind(data, prep);
+  $("#peakNote").textContent = PEAK_NOTE[state.histKind];
+  show($("#shiftBox"), state.histKind !== "flat");
+  show($("#bandsPanel"), state.histKind !== "flat");
+
   renderPeriodCaption(data);
   renderDaily(prep);
   renderShift();
@@ -2246,7 +2278,7 @@ function renderShift() {
   const days = state.prep.days.length;
   $("#shiftResult").textContent = pounds(saved) + " saved";
   $("#shiftNote").textContent = "That's " + moved.toFixed(1) + " kWh moved over " + days + " days, about " +
-    pounds((saved / days) * 30.4) + " a month. Uses each day's real Agile prices and its " + CHEAP_SLOTS + " cheapest half-hours outside 4–7pm.";
+    pounds((saved / days) * 30.4) + " a month. Uses each day's real prices and its " + CHEAP_SLOTS + " cheapest half-hours outside 4–7pm.";
 }
 $("#shift").addEventListener("input", renderShift);
 
@@ -2385,7 +2417,7 @@ async function pollLive() {
     }
   }
 }
-// Today so far: Home Mini half-hours priced at that day's Agile rates, plus today's standing charge.
+// Today so far: Home Mini half-hours priced at that day's rates, plus today's standing charge.
 async function refreshToday(force) {
   if (!force && Date.now() - state.todayAt < TODAY_EVERY_MS) return;
   state.todayAt = Date.now();
@@ -2865,6 +2897,33 @@ function wireBands(getBands, saveBands, onChange) {
   });
 }
 
+// ---------- tariff type (same in both apps) ----------
+// "agile" for Agile Octopus. Otherwise "tou" (time of use, such as Go or Cosy) if the price changes during
+// any one day of `slots` ([ms, pence] pairs), or "flat" if it never does (Flexible, fixes, Tracker).
+// Flat tariffs have no cheaper times, so Prices ahead, price bands and the move-your-use estimate are hidden.
+function tariffKind(code, slots) {
+  if (/AGILE/i.test(code || "")) return "agile";
+  const byDay = new Map();
+  for (const [ms, p] of slots || []) {
+    if (p == null) continue;
+    const k = dayKey(new Date(ms));
+    if (!byDay.has(k)) byDay.set(k, new Set());
+    byDay.get(k).add(p);
+  }
+  for (const set of byDay.values()) if (set.size > 1) return "tou";
+  return "flat";
+}
+// The same for the history: the latest tariff's half-hours only, so an earlier switch doesn't count.
+function historyKind(data, prep) {
+  const h = data.tariff_history || [];
+  const last = h.length ? h[h.length - 1] : null;
+  const since = last && last.from ? Date.parse(last.from) : 0;
+  return tariffKind(last ? last.code : "", prep.rows.filter((r) => r.d.getTime() >= since).map((r) => [r.d.getTime(), r.p]));
+}
+const currentKind = () => (state.ahead ? tariffKind(state.ahead.code, state.ahead.slots) : state.histKind || "agile");
+const PEAK_NOTE = { agile: "Agile is dearest 16:00–19:00", tou: "How much of each day's cost falls at 4–7pm",
+  flat: "Your price is the same all day, so this only shows when you use it" };
+
 // ---------- prices ahead (same as the iPhone app) ----------
 const AHEAD_EVERY_MS = 15 * 60000;
 const hhmm = (d) => d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
@@ -2876,6 +2935,7 @@ async function loadAhead(force) {
     state.ahead = await api("/api/ahead");
     state.aheadAt = Date.now();
     renderAhead();
+    renderLivePill();
   } catch (e) {
     if (!state.ahead) $("#aheadChart").innerHTML = "";
     $("#aheadReadout").textContent = e.message;
@@ -2889,10 +2949,13 @@ function renderAhead() {
   renderPriceGlance();
   const a = state.ahead;
   if (!a) return;
+  const kind = tariffKind(a.code, a.slots);
+  show($("#aheadPanel"), kind !== "flat");
+  if (kind === "flat") return;
   const now = Date.now(), slotStart = now - (now % 1800000);
   const slots = a.slots.filter((s) => s[0] >= slotStart);
   const box = $("#aheadChart");
-  if (!slots.length) { box.innerHTML = '<p class="muted small">No prices published beyond now yet. Tomorrow\'s usually appear around 4pm.</p>'; $("#bestWindow").textContent = "–"; return; }
+  if (!slots.length) { box.innerHTML = '<p class="muted small">No prices published beyond now yet.' + (kind === "agile" ? " Tomorrow\'s usually appear around 4pm." : "") + '</p>'; $("#bestWindow").textContent = "–"; return; }
   const last = new Date(slots[slots.length - 1][0] + 1800000);
   $("#aheadSpan").textContent = "Published to " + last.toLocaleDateString("en-GB", { weekday: "short" }) + " " + hhmm(last);
   const L = 40, R = 6, T = 10, B = 24, H = 200;
@@ -2903,7 +2966,7 @@ function renderAhead() {
   const tick = niceMax((vMax - vMin) / 4);
   const lo = Math.floor(vMin / tick) * tick, hiV = Math.ceil(vMax / tick) * tick;
   const y = (p) => T + (H - T - B) * (1 - (p - lo) / (hiV - lo));
-  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Agile unit prices for the coming half-hours" });
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Unit prices for the coming half-hours" });
   for (let v = lo; v <= hiV + 1e-9; v += tick) {
     svg.appendChild(svgEl("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "var(--line)", "stroke-width": 1 }));
     const t = svgEl("text", { x: L - 5, y: y(v) + 4, "text-anchor": "end" }); t.textContent = Math.round(v) + "p"; svg.appendChild(t);
@@ -2954,7 +3017,7 @@ function renderBest(slots) {
   $("#bestWindow").textContent = hhmm(s) + "–" + hhmm(e) + " " + when(s) + ", avg " + pence(best.avg);
   const lowest = slots.reduce((a, b) => (b[1] < a[1] ? b : a));
   const ld = new Date(lowest[0]);
-  const soon = slots[slots.length - 1][0] - Date.now() < 12 * 3600000;
+  const soon = state.ahead && /AGILE/i.test(state.ahead.code) && slots[slots.length - 1][0] - Date.now() < 12 * 3600000;
   $("#bestNote").textContent = "Lowest half-hour: " + hhmm(ld) + " " + when(ld) + " at " + pence(lowest[1]) + "." +
     (soon ? " Tomorrow's prices usually appear around 4pm." : "");
 }
@@ -2990,6 +3053,11 @@ function renderPriceGlance() {
     el.appendChild(p);
   };
   const bandWord = (p) => BAND_LABEL[bandOf(p, b)];
+  if (tariffKind(a.code, slots) === "flat") {
+    if (i >= 0) line([["Unit rate", pence(slots[i][1]) + " per kWh, the same all day"]]);
+    show(el, el.childNodes.length > 0);
+    return;
+  }
   if (i >= 0) {
     const cur = slots[i][1];
     let j = i + 1;
@@ -3021,10 +3089,12 @@ function livePill(l) {
     pill.className = "pill stale"; pill.textContent = "Reading out of date";
     return pill;
   }
-  if (l.rate_p == null) { pill.className = "pill off"; pill.textContent = isPeak(new Date()) ? "4–7pm peak" : "Price not published"; return pill; }
+  const kind = currentKind(), peakNow = kind === "agile" && isPeak(new Date());
+  if (l.rate_p == null) { pill.className = "pill off"; pill.textContent = peakNow ? "4–7pm peak" : "Price not published"; return pill; }
+  if (kind === "flat") { pill.className = "pill off"; pill.textContent = "Same price all day"; return pill; }
   const band = bandOf(l.rate_p, getBands());
   pill.className = "pill " + ({ low: "cheap", mid: "off", high: "peak" })[band];
-  pill.textContent = BAND_LABEL[band] + " rate" + (isPeak(new Date()) ? " · 4–7pm peak" : "");
+  pill.textContent = BAND_LABEL[band] + " rate" + (peakNow ? " · 4–7pm peak" : "");
   return pill;
 }
 function renderLivePill() {
@@ -3429,7 +3499,7 @@ function checkBill(b, data) {
       reasons.push("The kWh differ: Octopus billed " + b.kwh.toFixed(1) + " kWh, your half-hourly readings show " + ours.kwh.toFixed(1) +
         " kWh for the same days. A bill can use estimated readings, or readings that were corrected later. Ask Octopus which readings the bill used.");
     } else {
-      reasons.push("The kWh match, so the difference is in the pricing. Check the tariff on the bill: OctoDave prices every half-hour at your Agile rate. Credits, adjustments or a different tariff on Octopus's side would explain it.");
+      reasons.push("The kWh match, so the difference is in the pricing. Check the tariff on the bill: OctoDave prices every half-hour at your tariff's rate. Credits, adjustments or a different tariff on Octopus's side would explain it.");
     }
     if (ours.unpriced) reasons.push(ours.unpriced + " half-hours had no published price, so OctoDave left them out.");
     if (ours.est) reasons.push("Some of these days are still Home Mini estimates in OctoDave.");
@@ -3536,7 +3606,7 @@ function renderBillCheck(res, data) {
     list.appendChild(row);
   }
   body.appendChild(list);
-  body.appendChild(el("p", "muted small", "Your readings are priced at your Agile rates with VAT, plus the daily standing charge. Statements come straight from your Octopus account; nothing is sent anywhere else."));
+  body.appendChild(el("p", "muted small", "Your readings are priced at your tariff's rates with VAT, plus the daily standing charge. Statements come straight from your Octopus account; nothing is sent anywhere else."));
 }
 
 // loadBills() -> {raw_bills, raw_account, errors}; loadReadings(fromKey) -> analysis data from that day to now.
