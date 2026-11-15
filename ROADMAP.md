@@ -92,6 +92,8 @@ Dave's idea: usage rises when it's cold (electric heating, plus hot water and sh
 
 ## 3. Later
 
+- **Gas, next steps (gas panel done in 1.25).** Add gas to the billing-month total, forecast and budget; a gas column in the CSV export; gas charges in the bill check (they currently show under other charges). Check the m³/kWh guess and the conversion against the friend's first real bill.
+
 - **Intelligent Octopus Go charging slots.** Octopus charges smart-charging slots outside 23:30–05:30 at the off-peak rate, but they aren't in the published rates, so OctoDave prices those half-hours at the peak rate. GraphQL has `completedDispatches(accountNumber)` ("All completed device dispatches 12 hours behind") and `flexPlannedDispatches(deviceId)`. Needs a real Intelligent Go account to check what it returns and how far back it goes.
 
 - **Price alerts (done 10 Oct 2026; moved to GitHub Actions 19 Oct 2026).** `.github/workflows/agile-alert.yml` runs `alerts/agile_alert.py` daily at 16:35 and 18:35 UTC for Region A and pushes through ntfy only when tomorrow has a negative or under-5p half-hour, or when the prices weren't out or the check failed. It replaced the Claude scheduled task (now paused), which needed a manual approval to fetch the prices and so failed unattended. It re-enables itself on each run so GitHub's 60-day pause doesn't apply.

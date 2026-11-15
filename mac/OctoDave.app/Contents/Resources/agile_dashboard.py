@@ -43,7 +43,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_NAME = "OctoDave"
-VERSION = "1.24"
+VERSION = "1.25"
 
 # Octopus documents api.octopus.energy as the API host. The account page's own
 # examples use api.oegb-kraken.energy, so that is kept as a fallback if the
@@ -401,7 +401,8 @@ def fetch_rates(octo, tariff_code, kind, t0, t1):
     if tariff_code.upper().startswith("E-2R-"):
         raise ApiError(TWO_RATE_MSG, 400)
     product = tariff_to_product(tariff_code)
-    path = "/v1/products/%s/electricity-tariffs/%s/%s/" % (product, tariff_code, kind)
+    fuel = "gas-tariffs" if tariff_code.upper().startswith("G-") else "electricity-tariffs"
+    path = "/v1/products/%s/%s/%s/%s/" % (product, fuel, tariff_code, kind)
     rows = octo.get_all(path, {"period_from": iso_utc(t0), "period_to": iso_utc(t1), "page_size": 1500})
     if not rows:
         rows = octo.get_all(path, {"page_size": 100})
@@ -483,6 +484,67 @@ def region_tariff_code(octo, product_code, region):
     if not t or not t.get("code"):
         raise ApiError("No %s price is published for region %s." % (product_code, region.strip("_")))
     return t["code"], detail.get("full_name") or detail.get("display_name") or product_code
+
+
+# --------------------------------------------------------------------------
+# Gas (same logic as the iPhone app's gas functions)
+# --------------------------------------------------------------------------
+
+def gas_meter_from_account(acc, mpan):
+    """The gas meter at the same property as this electricity meter, or None.
+    Returns {"mprn", "serials", "agreements": [(code, start, end)]}."""
+    prop = next((p for p in acc.get("properties", [])
+                 if any(e.get("mpan") == mpan for e in p.get("electricity_meter_points", []))), None)
+    gmps = (prop or {}).get("gas_meter_points") or []
+    if not gmps or not gmps[0].get("mprn"):
+        return None
+    gmp = gmps[0]
+    serials = [m.get("serial_number") for m in gmp.get("meters", []) if m.get("serial_number")]
+    ag = sorted([(a["tariff_code"], parse_ts(a["valid_from"]) if a.get("valid_from") else 0,
+                  parse_ts(a["valid_to"]) if a.get("valid_to") else float("inf"))
+                 for a in gmp.get("agreements", []) if (a.get("tariff_code") or "").upper().startswith("G-")],
+                key=lambda x: x[1])
+    if not serials or not ag:
+        return None
+    code, start, end = ag[-1]
+    if end != float("inf") and end < time.time():
+        ag[-1] = (code, start, float("inf"))  # still on it
+    return {"mprn": gmp["mprn"], "serials": serials, "agreements": ag}
+
+
+def region_gas_code(octo, product_code, region):
+    detail = octo.request("/v1/products/%s/" % product_code)
+    by_region = (detail.get("single_register_gas_tariffs") or {}).get(region) or {}
+    t = by_region.get("direct_debit_monthly") or (next(iter(by_region.values())) if by_region else None)
+    if not t or not t.get("code"):
+        return None
+    return t["code"], detail.get("full_name") or detail.get("display_name") or product_code
+
+
+# Smart gas meters report cubic metres (most newer meters) or kWh (some older ones), and Octopus
+# doesn't say which. No home boiler burns 2 m³ (about 22 kWh) in half an hour, so a bigger
+# half-hour means the meter reports kWh. The setting overrides this.
+GAS_CV, GAS_VCF = 39.5, 1.02264  # typical calorific value in MJ/m³, and the standard volume correction
+
+
+def gas_units_for(max_half_hour, setting):
+    if setting in ("m3", "kwh"):
+        return setting, False
+    return ("kwh" if max_half_hour > 2 else "m3"), True
+
+
+def gas_kwh(v, units):
+    return v * GAS_VCF * GAS_CV / 3.6 if units == "m3" else v
+
+
+def bill_dates(bill_day, now=None):
+    """Start of the current billing month and the next one (local dates), as billDates() in the page."""
+    now = now or datetime.now()
+    y, m = now.year, now.month - (1 if now.day < bill_day else 0)
+    start = datetime(y + (m - 1) // 12, (m - 1) % 12 + 1, bill_day)
+    m2 = m + 1
+    nxt = datetime(y + (m2 - 1) // 12, (m2 - 1) % 12 + 1, bill_day)
+    return start, nxt
 
 
 def price_today(rows, units, day_start):
@@ -575,6 +637,8 @@ class App:
         self.ahead_cache = None
         self.weather_cache = None
         self.bills_cache = None
+        self.gas_cache = {}
+        self.gas_meter_cache = None
         self.current_rate_cache = {}
         self.agreement_extended = None
         self.last_seen = time.monotonic()
@@ -603,6 +667,7 @@ class App:
             "band_low_p": self.cfg.get("band_low_p", BAND_DEFAULTS[0]),
             "band_high_p": self.cfg.get("band_high_p", BAND_DEFAULTS[1]),
             "show_equipment": bool(self.cfg.get("show_equipment")),
+            "gas_units": self.cfg.get("gas_units") or "auto",
             "region": (self.cfg.get("region") or "").strip("_"),
             "host": self.octo.host if self.octo else None,
             "live_available": bool(self.cfg.get("account") or self.cfg.get("device_id")),
@@ -675,6 +740,8 @@ class App:
             self.ahead_cache = None
             self.weather_cache = None
             self.current_rate_cache.clear()
+            self.gas_cache.clear()
+            self.gas_meter_cache = None
         return self.status()
 
     def set_prefs(self, body):
@@ -704,9 +771,13 @@ class App:
             cfg["band_low_p"], cfg["band_high_p"] = low, high
         if "show_equipment" in body:
             cfg["show_equipment"] = bool(body.get("show_equipment"))
+        if "gas_units" in body:
+            cfg["gas_units"] = body.get("gas_units") if body.get("gas_units") in ("m3", "kwh") else "auto"
         save_config(cfg)
         with self.lock:
             self.cfg = cfg
+            if "gas_units" in body:
+                self.gas_cache.clear()
         return self.status()
 
     def forget(self):
@@ -720,6 +791,8 @@ class App:
             self.today_cache = None
             self.ahead_cache = None
             self.weather_cache = None
+            self.gas_cache.clear()
+            self.gas_meter_cache = None
         return self.status()
 
     # -- tariff history -----------------------------------------------------
@@ -1192,6 +1265,139 @@ class App:
     BILLS_Q = 'query Bills($acc: String!) { account(accountNumber: $acc) { bills(first: 12) { edges { node { id billType fromDate toDate issuedDate attachments(first: 1) { edges { node { temporaryUrl filename } } } ... on StatementType { openingBalance closingBalance consumptionStartDate consumptionEndDate totalCharges { netTotal taxTotal grossTotal } totalCredits { netTotal taxTotal grossTotal } transactions(first: 60) { edges { node { __typename postedDate amount title isHeld amounts { net tax gross } ... on Charge { isExport consumption { startDate endDate quantity unit usageCost supplyCharge } } } } } } } } } } }'
     ACC_Q = 'query Pay($acc: String!) { account(accountNumber: $acc) { balance billingAddressLine1 billingAddressPostcode paymentSchedules(first: 5) { edges { node { validFrom validTo paymentAmount paymentDay paymentFrequency isVariablePaymentAmount isPaymentHoliday } } } } }'
 
+    # -- gas ----------------------------------------------------------------------
+
+    def gas_meter(self):
+        """The gas meter from the account (looked up at most hourly), with the serial that has readings."""
+        if not self.cfg.get("account"):
+            return None
+        if self.gas_meter_cache and time.time() - self.gas_meter_cache[0] < 3600:
+            return self.gas_meter_cache[1]
+        meter = gas_meter_from_account(self.octo.request("/v1/accounts/%s/" % self.cfg["account"]), self.cfg["mpan"])
+        if meter:
+            # A meter point can list old meters too: use the one with the latest reading.
+            best = None
+            for serial in meter["serials"]:
+                try:
+                    rows = self.octo.get_all("/v1/gas-meter-points/%s/meters/%s/consumption/" % (meter["mprn"], serial),
+                                             {"period_from": iso_utc(time.time() - 60 * 86400), "page_size": 1})
+                except ApiError:
+                    rows = []
+                t = parse_ts(rows[0]["interval_start"]) if rows else -1
+                if best is None or t > best[1]:
+                    best = (serial, t)
+            meter["serial"] = best[0] if best[1] >= 0 else meter["serials"][-1]
+        self.gas_meter_cache = (time.time(), meter)
+        return meter
+
+    def gas(self, days, refresh=False):
+        days = max(1, min(int(days), 366))
+        with self.lock:
+            hit = self.gas_cache.get(days)
+        if hit and not refresh and time.time() - hit[0] < ANALYSIS_TTL:
+            return hit[1]
+        data = self._build_gas(days)
+        with self.lock:
+            self.gas_cache[days] = (time.time(), data)
+        return data
+
+    def _build_gas(self, days):
+        """Gas for the last `days` days and this billing month, priced day by day (gas prices change daily at most)."""
+        meter = self.gas_meter()
+        if not meter:
+            return {"enabled": False}
+        octo, cfg, now = self.octo, self.cfg, int(time.time())
+        bill_start, bill_next = bill_dates(int(cfg.get("bill_day") or 15))
+        ps = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days)
+        period_from = int(ps.timestamp())
+        t_from = min(period_from, int(bill_start.timestamp()), now - 35 * 86400)
+        cons = octo.get_all("/v1/gas-meter-points/%s/meters/%s/consumption/" % (meter["mprn"], meter["serial"]),
+                            {"period_from": iso_utc(t_from), "period_to": iso_utc(now), "page_size": 25000,
+                             "order_by": "period"})
+        raw = []
+        for r in cons:
+            try:
+                raw.append((parse_ts(r["interval_start"]), float(r["consumption"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+        units, auto = gas_units_for(max([v for _, v in raw] or [0]), cfg.get("gas_units"))
+        by_day = {}
+        for t, v in raw:
+            g = by_day.setdefault(local_date(t), {"kwh": 0.0, "n": 0})
+            g["kwh"] += gas_kwh(v, units)
+            g["n"] += 1
+        tables = []
+        for code, s, e in meter["agreements"]:
+            lo, hi = max(s, t_from), min(e, now + 2 * 86400)
+            if lo >= hi:
+                continue
+            tables.append({"code": code, "s": s, "e": e,
+                           "unit": fetch_rates(octo, code, "standard-unit-rates", lo, hi),
+                           "standing": fetch_rates(octo, code, "standing-charges", lo, hi)})
+
+        def table_at(t):
+            return next((x for x in tables if x["s"] <= t < x["e"]), tables[-1] if tables else None)
+
+        def noon(key):
+            return int(datetime.strptime(key + " 12:00", "%Y-%m-%d %H:%M").timestamp())
+
+        rows = []
+        for day in sorted(by_day):
+            g, tb = by_day[day], table_at(noon(day))
+            rate = tb["unit"].at(noon(day)) if tb else None
+            st = tb["standing"].at(noon(day)) if tb else None
+            rows.append({"day": day, "kwh": g["kwh"], "rate_p": rate, "cost_p": None if rate is None else g["kwh"] * rate,
+                         "standing_p": st, "complete": g["n"] >= 46})
+        cur = table_at(now)
+        products = self.products()
+        prod = next((x for x in products if cur and x.get("code") == tariff_to_product(cur["code"])), None)
+        today_key = local_date(now)
+        tomorrow_key = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+        out = {
+            "enabled": True, "units": units, "units_auto": auto, "units_setting": cfg.get("gas_units") or "auto", "cv": GAS_CV,
+            "tariff": {"code": cur["code"], "name": (prod.get("display_name") or prod.get("full_name")) if prod
+                       else tariff_to_product(cur["code"])} if cur else None,
+            "rate_today_p": cur["unit"].at(noon(today_key)) if cur else None,
+            "rate_tomorrow_p": cur["unit"].at(noon(tomorrow_key)) if cur else None,
+            "standing_p": cur["standing"].at(now) if cur else None,
+            "days": rows, "latest_ms": (raw[-1][0] + 1800) * 1000 if raw else None,
+            "period_from": ps.strftime("%Y-%m-%d"), "bill_from": bill_start.strftime("%Y-%m-%d"),
+            "bill_to": (bill_next - timedelta(days=1)).strftime("%Y-%m-%d"),
+            "compare": [],
+        }
+        # Other gas tariffs over the period's complete days.
+        pdays = [r for r in rows if r["day"] >= out["period_from"] and r["complete"] and r["cost_p"] is not None]
+        if pdays:
+            actual = sum(r["cost_p"] + (r["standing_p"] or 0) for r in pdays)
+            out["compare"].append({"label": "Your tariff", "name": out["tariff"]["name"] if out["tariff"] else "",
+                                   "total_p": actual, "actual": True, "coverage": 1})
+            lo, hi = noon(pdays[0]["day"]) - 12 * 3600, noon(pdays[-1]["day"]) + 12 * 3600
+            picks, _ = pick_comparison_products(products)
+            for label, product in picks:
+                try:
+                    rc = region_gas_code(octo, product["code"], cfg["region"])
+                    if not rc or any(x["code"] == rc[0] for x in tables):
+                        continue
+                    unit = fetch_rates(octo, rc[0], "standard-unit-rates", lo, hi)
+                    standing = fetch_rates(octo, rc[0], "standing-charges", lo, hi)
+                    total, covered = 0.0, 0
+                    for r in pdays:
+                        p = unit.at(noon(r["day"]))
+                        if p is not None:
+                            covered += 1
+                        else:
+                            p = unit.nearest(noon(r["day"]))
+                        sc = standing.at(noon(r["day"]))
+                        if sc is None:
+                            sc = standing.nearest(noon(r["day"]))
+                        total += r["kwh"] * (p or 0) + (sc or 0)
+                    out["compare"].append({"label": label, "name": rc[1], "total_p": total,
+                                           "coverage": covered / len(pdays)})
+                except ApiError as e:
+                    out["compare"].append({"label": label, "name": product.get("display_name") or product.get("code"),
+                                           "error": str(e)})
+        return out
+
     def bills(self):
         """Octopus's statements and payment details for the bill check (fetched on request, kept 30 minutes)."""
         if self.bills_cache and time.time() - self.bills_cache[0] < 30 * 60:
@@ -1425,6 +1631,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, APP.weather())
             if path == "/api/ahead":
                 return self._json(200, APP.ahead())
+            if path == "/api/gas":
+                refresh = (query.get("refresh") or ["0"])[0] == "1"
+                return self._json(200, APP.gas(days, refresh))
             if path == "/api/export.csv":
                 to = (query.get("to") or [None])[0]
                 if to and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", to):
@@ -1817,6 +2026,25 @@ details.workings dt { color: var(--muted); } details.workings dd { margin: 0; fo
       </div>
     </section>
 
+    <section class="panel" id="gasPanel" aria-labelledby="gasTitle" hidden>
+      <div class="panel-head">
+        <h2 id="gasTitle">Gas</h2>
+        <span class="muted small" id="gasSpan"></span>
+      </div>
+      <p class="small" id="gasPrices" style="margin:0 0 10px"></p>
+      <div class="billtiles" id="gasTiles"></div>
+      <p class="muted small" id="gasNote"></p>
+      <div class="chart" id="gasChart"></div>
+      <p class="muted small" id="gasReadout" style="min-height:1.4em;margin:4px 0 0">Tap a bar for that day.</p>
+      <h3 style="margin:14px 0 8px;font-size:0.95rem">The same gas on other tariffs</h3>
+      <div class="cmp" id="gasCmp"></div>
+      <details class="workings"><summary>How gas is worked out</summary>
+        <dl id="gasWorkings"></dl>
+        <p class="small" style="margin:10px 0 0"><label for="gasUnits">Your gas meter reports </label>
+          <select id="gasUnits"><option value="auto">Work it out from the readings</option><option value="m3">Cubic metres (m³)</option><option value="kwh">kWh</option></select></p>
+      </details>
+    </section>
+
     <section class="panel" aria-labelledby="peakTitle">
       <div class="panel-head">
         <h2 id="peakTitle">The 4–7pm peak</h2>
@@ -2000,6 +2228,7 @@ const svgEl = (tag, attrs) => {
   return el;
 };
 function show(el, on) { el.hidden = !on; }
+function chartWidth(el) { return Math.max(300, Math.floor(el.clientWidth || el.parentNode.clientWidth || 600)); }
 function setError(el, msg) { el.textContent = msg || ""; show(el, !!msg); }
 
 // ---------- setup ----------
@@ -2080,8 +2309,9 @@ document.querySelectorAll("#periodControls .seg button").forEach((b) => b.addEve
   state.days = Number(b.dataset.days);
   document.querySelectorAll("#periodControls .seg button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
   loadAnalysis(false);
+  loadGas(false);
 }));
-$("#refreshBtn").addEventListener("click", () => { loadAnalysis(true); loadAhead(true); loadBill(true); });
+$("#refreshBtn").addEventListener("click", () => { loadAnalysis(true); loadAhead(true); loadBill(true); loadGas(true); });
 
 // ---------- analysis ----------
 const billDay = () => (state.status && state.status.bill_day) || 15;
@@ -2092,6 +2322,21 @@ $("#cmpEquip").addEventListener("change", async (ev) => {
   try { state.status = await api("/api/prefs", { method: "POST", body: JSON.stringify({ show_equipment: ev.target.checked }) }); }
   catch (e) { ev.target.checked = showEquip(); return; }
   loadAnalysis(false);
+});
+async function loadGas(refresh) {
+  if (!(state.status && state.status.account)) { show($("#gasPanel"), false); return; }
+  try {
+    state.gas = await api("/api/gas?days=" + state.days + (refresh ? "&refresh=1" : ""));
+    renderGas(state.gas);
+  } catch (e) {
+    // Only say so if gas was showing; otherwise stay out of the way of electricity-only accounts.
+    if (state.gas && state.gas.enabled) { $("#gasNote").textContent = "Couldn't update gas: " + e.message; }
+  }
+}
+$("#gasUnits").addEventListener("change", async (e) => {
+  try { state.status = await api("/api/prefs", { method: "POST", body: JSON.stringify({ gas_units: e.target.value }) }); }
+  catch (err) { return; }
+  loadGas(true);
 });
 async function loadBill(refresh) {
   const bill = billDates(billDay());
@@ -2464,6 +2709,7 @@ document.addEventListener("visibilitychange", () => {
   if (state.live) pollLive();
   loadAhead(false);
   loadBill(false);
+  loadGas(false);
 });
 
 // ---------- weather (same in both apps) ----------
@@ -2690,6 +2936,107 @@ function renderForecast(f, bill) {
   }
 }
 
+
+// ---------- gas panel (same in both apps) ----------
+// Shown only when the account has gas; g comes from App.gas() / GET /api/gas.
+function renderGas(g) {
+  const panel = $("#gasPanel");
+  show(panel, !!(g && g.enabled));
+  if (!g || !g.enabled) return;
+  const fmtDT = (ms) => new Date(ms).toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  $("#gasSpan").textContent = (g.tariff ? g.tariff.name : "") + (g.latest_ms ? " · readings to " + fmtDT(g.latest_ms) : "");
+  const parts = [];
+  if (g.rate_today_p != null) parts.push("Today " + pence(g.rate_today_p) + " per kWh");
+  if (g.rate_tomorrow_p != null) {
+    const d = g.rate_tomorrow_p - (g.rate_today_p || 0);
+    parts.push("tomorrow " + pence(g.rate_tomorrow_p) + (g.rate_today_p == null || Math.abs(d) < 0.05 ? "" : " (" + (d > 0 ? "up " : "down ") + Math.abs(d).toFixed(2) + "p)"));
+  } else parts.push("tomorrow's price isn't out yet");
+  if (g.standing_p != null) parts.push("standing charge " + pence(g.standing_p) + " a day");
+  $("#gasPrices").textContent = parts.join(" · ");
+
+  const sum = (rows) => rows.reduce((a, r) => ({ kwh: a.kwh + r.kwh, unit: a.unit + (r.cost_p || 0), standing: a.standing + (r.standing_p || 0) }), { kwh: 0, unit: 0, standing: 0 });
+  const period = g.days.filter((r) => r.day >= g.period_from), month = g.days.filter((r) => r.day >= g.bill_from);
+  const P = sum(period), M = sum(month);
+  const tiles = $("#gasTiles"); tiles.replaceChildren();
+  const tile = (label, value, sub) => {
+    const t = document.createElement("div"); t.className = "billtile";
+    t.innerHTML = '<span class="label"></span><span class="value"></span><span class="sub"></span>';
+    t.children[0].textContent = label; t.children[1].textContent = value; t.children[2].textContent = sub;
+    tiles.appendChild(t);
+  };
+  tile("This billing month", month.length ? pounds(M.unit + M.standing) : "–", month.length ? Math.round(M.kwh) + " kWh since " + dayLabel(g.bill_from).replace(/^\w+ /, "") :
+    "No gas readings since " + dayLabel(g.bill_from).replace(/^\w+ /, "") + " yet");
+  tile("Last " + state.days + " days", pounds(P.unit + P.standing), Math.round(P.kwh) + " kWh, incl. standing charge");
+  tile("Average price", P.kwh > 0 ? pence(P.unit / P.kwh) : "–", "per kWh, before the standing charge");
+  $("#gasNote").textContent = g.days.length ? "Gas readings arrive a day or two late, so these figures stop at the latest one. Faded bars are part days." :
+    "Octopus has no gas readings for this period yet.";
+
+  // Daily chart
+  const box = $("#gasChart"); box.replaceChildren();
+  if (period.length) {
+    const W = chartWidth(box), H = 150, L = 34, R = 6, T = 8, B = 22, ih = H - T - B;
+    const max = niceMax(Math.max(...period.map((r) => r.kwh), 1));
+    const svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, width: W, height: H, role: "img", "aria-label": "Gas used each day, in kWh" });
+    for (const f of [0, 0.5, 1]) {
+      const y = T + ih * (1 - f);
+      svg.appendChild(svgEl("line", { x1: L, x2: W - R, y1: y, y2: y, stroke: "var(--line)" }));
+      const tx = svgEl("text", { x: L - 4, y: y + 4, "text-anchor": "end", "font-size": 10, fill: "var(--muted)" }); tx.textContent = Math.round(max * f); svg.appendChild(tx);
+    }
+    const bw = (W - L - R) / period.length;
+    period.forEach((r, i) => {
+      const h = ih * r.kwh / max;
+      svg.appendChild(svgEl("rect", { x: L + i * bw + bw * 0.15, y: T + ih - h, width: Math.max(1, bw * 0.7), height: Math.max(0, h), rx: 2,
+        fill: "var(--peak)", "fill-opacity": r.complete ? 1 : 0.45, "data-i": i, style: "cursor:pointer" }));
+    });
+    for (const i of [0, period.length - 1]) {
+      const tx = svgEl("text", { x: i ? W - R : L, y: H - 6, "text-anchor": i ? "end" : "start", "font-size": 10, fill: "var(--muted)" });
+      tx.textContent = dayLabel(period[i].day).replace(/^\w+ /, ""); svg.appendChild(tx);
+    }
+    svg.addEventListener("click", (ev) => {
+      const i = ev.target.dataset ? ev.target.dataset.i : null;
+      if (i == null) return;
+      const r = period[Number(i)];
+      $("#gasReadout").textContent = dayLabel(r.day) + ": " + r.kwh.toFixed(1) + " kWh at " + pence(r.rate_p) + ", " +
+        (r.cost_p == null ? "price not known" : pounds(r.cost_p + (r.standing_p || 0)) + " incl. standing charge") + (r.complete ? "" : " (part day)");
+    });
+    box.appendChild(svg);
+  }
+
+  // Other tariffs
+  const cmp = $("#gasCmp"); cmp.replaceChildren();
+  const actual = g.compare.find((r) => r.actual);
+  const valid = g.compare.filter((r) => r.total_p != null), cmax = Math.max(...valid.map((r) => r.total_p), 1);
+  if (!actual) { const p = document.createElement("p"); p.className = "muted small"; p.textContent = "Needs at least one full day of gas readings in this period."; cmp.appendChild(p); }
+  else for (const r of [actual, ...valid.filter((x) => !x.actual).sort((a, b) => a.total_p - b.total_p), ...g.compare.filter((x) => x.error)]) {
+    const row = document.createElement("div"); row.className = "cmp-row" + (r.actual ? " actual" : "");
+    const name = document.createElement("div"); name.className = "name";
+    const b = document.createElement("b"); b.textContent = r.label; name.appendChild(b);
+    const sp = document.createElement("span"); sp.textContent = r.name || ""; name.appendChild(sp);
+    const amt = document.createElement("div"); amt.className = "amt";
+    const cell = document.createElement("div"); cell.className = "bar-cell";
+    if (r.error) { amt.textContent = "–"; const m = document.createElement("span"); m.className = "muted small"; m.textContent = r.error; cell.appendChild(m); }
+    else {
+      const bar = document.createElement("div"); bar.className = "bar"; bar.style.width = ((r.total_p / cmax) * 100).toFixed(1) + "%"; cell.appendChild(bar);
+      amt.textContent = pounds(r.total_p);
+      const sm = document.createElement("small");
+      if (r.actual) { sm.textContent = "full days, incl. standing"; sm.className = "muted"; }
+      else { const d = r.total_p - actual.total_p; sm.textContent = d > 0 ? pounds(d) + " more" : pounds(-d) + " less"; sm.className = "delta " + (d > 0 ? "up" : "down"); }
+      amt.appendChild(sm);
+      if (r.coverage < 0.99) { const nn = document.createElement("span"); nn.className = "muted small"; nn.textContent = "Prices published for " + Math.round(r.coverage * 100) + "% of the days; nearest price used for the rest."; cell.appendChild(nn); }
+    }
+    row.append(name, amt, cell); cmp.appendChild(row);
+  }
+
+  // Workings and the units setting
+  const dl = $("#gasWorkings"); dl.replaceChildren();
+  const add = (k, v) => { const dt = document.createElement("dt"); dt.textContent = k; const dd = document.createElement("dd"); dd.textContent = v; dl.append(dt, dd); };
+  add("Meter units", (g.units === "m3" ? "Cubic metres" : "kWh") + (g.units_auto ? (g.units === "m3" ? ", worked out from the readings (no half-hour above 2, which would be too much gas for a home boiler in m³)" :
+    ", worked out from the readings (some half-hours are above 2, too much for a home boiler in m³)") : ", as set below"));
+  if (g.units === "m3") add("Converting to kWh", "m³ × 1.02264 × " + g.cv + " ÷ 3.6. Octopus uses the actual calorific value on your bill (usually 38 to 40), so its totals can differ a little.");
+  add("Prices", "Each day's gas at that day's unit rate, plus that day's standing charge. Both include 5% VAT.");
+  add("Other tariffs", "The same full days of gas at each tariff's published unit rates and standing charge for your region.");
+  $("#gasUnits").value = g.units_setting || "auto";
+}
 
 // ---------- budget (same in both apps) ----------
 // Spent so far, the even pace for this point in the month, and the forecast, against a monthly budget.
@@ -3667,6 +4014,7 @@ function startDashboard(fresh) {
   loadAnalysis(!!fresh);
   loadAhead(true);
   loadBill(!!fresh);
+  loadGas(!!fresh);
   startLive();
 }
 
@@ -3695,7 +4043,7 @@ function startDashboard(fresh) {
 # App mode: stop after this long with no sign of an open dashboard tab. Safari pauses the timers of
 # background tabs, so an open but unwatched tab can go quiet; an hour keeps that from stopping the app.
 IDLE_LIMIT = 60 * 60
-PREF_KEYS = ("budget_p", "band_low_p", "band_high_p", "show_equipment")
+PREF_KEYS = ("budget_p", "band_low_p", "band_high_p", "show_equipment", "gas_units")
 BAND_DEFAULTS = (10, 25)  # pence: Low is under the first, High is the second and over
 
 

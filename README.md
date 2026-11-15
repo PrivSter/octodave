@@ -19,6 +19,16 @@ Dave's own dashboard for Octopus Energy's **Agile Octopus** tariff, in two versi
 - **History** (7, 30 or 90 days, up to now: half-hours since Octopus's last settled reading come from the Home Mini and are marked as estimates): usage, cost, average price, the 4–7pm peak, a "shift your peak use" savings slider, a day view (click or tap a day for its half-hours, prices and band mix), the most expensive evenings, a half-hourly heatmap, insights (your always-on use and what it costs, and your busiest hour of the day), and what the same usage would have cost on Flexible, Tracker and a 12-month fix (tick a box to add tariffs that need extra equipment, such as Cosy for heat pumps or Snug for storage heaters, each labelled with what it needs).
 - CSV export of the half-hourly history.
 
+## Gas (1.25)
+
+If the account has a gas meter at the same address as the electricity meter, a **Gas** panel appears (above the 4–7pm peak). With no gas it doesn't appear and nothing else changes. Nothing extra to enter: the gas meter is found from the account number.
+- Today's gas unit price, tomorrow's when it's out (Tracker changes daily), and the standing charge.
+- This billing month so far, the last 7, 30 or 90 days (cost incl. standing charge, kWh, average price) and a daily kWh chart (tap a bar for that day).
+- The same gas on Flexible, Tracker and a 12-month fix.
+- Gas readings arrive a day or two late, so there's no live gas figure; the Home Mini doesn't show gas.
+- Many smart gas meters report cubic metres, some report kWh, and Octopus doesn't say which. OctoDave works it out (no home boiler burns 2 m³ in half an hour, so a larger half-hour means kWh), and the setting under "How gas is worked out" overrides it. Cubic metres are converted with m³ × 1.02264 × 39.5 ÷ 3.6; bills use the actual calorific value, so totals can differ a little.
+- Gas isn't in the billing-month forecast, budget, bill check or CSV export yet.
+
 ## Other tariffs (1.24)
 
 It also works for Octopus customers on other single-rate tariffs; a friend of Dave's with an electric car (Go or Intelligent Go) uses the iPhone version. Costs, history, today so far and live readings always use the tariff on the account. The app works out the type:
