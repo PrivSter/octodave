@@ -43,7 +43,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_NAME = "OctoDave"
-VERSION = "1.25"
+VERSION = "1.25.1"
 
 # Octopus documents api.octopus.energy as the API host. The account page's own
 # examples use api.oegb-kraken.energy, so that is kept as a fallback if the
@@ -484,6 +484,35 @@ def region_tariff_code(octo, product_code, region):
     if not t or not t.get("code"):
         raise ApiError("No %s price is published for region %s." % (product_code, region.strip("_")))
     return t["code"], detail.get("full_name") or detail.get("display_name") or product_code
+
+
+def name_history(octo, history, products):
+    """Adds a readable name to each tariff period: from the product list, or the product itself if no longer listed."""
+    for h in history:
+        code = tariff_to_product(h["code"])
+        p = next((x for x in products if x.get("code") == code), None)
+        if p is None:
+            try:
+                p = octo.request("/v1/products/%s/" % code)
+            except ApiError:
+                p = None
+        h["name"] = (p.get("display_name") or p.get("full_name") or code) if p else code
+
+
+def history_label(history):
+    """'Flexible Octopus', or after a switch 'Agile Octopus to 18 Nov, then Flexible Octopus'."""
+    def nm(h):
+        return h.get("name") or h["code"]
+    if len(history) == 1:
+        return nm(history[0])
+    parts = []
+    for i, h in enumerate(history):
+        if i == len(history) - 1:
+            parts.append("then " + nm(h))
+        else:
+            last_day = datetime.fromtimestamp(parse_ts(h["to"]) - 1)
+            parts.append("%s to %d %s" % (nm(h), last_day.day, last_day.strftime("%b")))
+    return ", ".join(parts)
 
 
 # --------------------------------------------------------------------------
@@ -966,9 +995,14 @@ class App:
         actual_standing = sum(standing_by_day.values())
         kwh_total = sum(readings.values())
 
+        try:
+            products_for_names = self.products()
+        except ApiError:
+            products_for_names = []
+        name_history(octo, history, products_for_names)
         comparisons = [{
             "label": "Your tariff",
-            "name": ", ".join(sorted({h["code"] for h in history})),
+            "name": history_label(history),
             "energy_p": round(actual_energy, 2),
             "standing_p": round(actual_standing, 2),
             "total_p": round(actual_energy + actual_standing, 2),
@@ -986,8 +1020,8 @@ class App:
         for label, product, needs in picks:
             try:
                 code, full_name = region_tariff_code(octo, product["code"], cfg["region"])
-                if any(h["code"] == code for h in history):
-                    continue  # already shown as Your tariff
+                if len(history) == 1 and history[0]["code"] == code:
+                    continue  # that's Your tariff (after a switch, show it for the whole period)
                 units = fetch_rates(octo, code, "standard-unit-rates", t0, t1)
                 standing = fetch_rates(octo, code, "standing-charges", t0, t1)
                 energy = 0.0
@@ -2813,8 +2847,30 @@ function computeForecast(data, bill, wx) {
   const actualKwh = cur.reduce((a, k) => a + byDay.get(k).kwh, 0);
   const lastDate = fromKey(lastKey);
   const win = keys.filter((k) => dayDiff(fromKey(k), lastDate) < 28);
-  const avgEnergy = win.reduce((a, k) => a + byDay.get(k).energy, 0) / win.length;
-  const standingDay = st(lastKey);
+  let avgEnergy = win.reduce((a, k) => a + byDay.get(k).energy, 0) / win.length;
+  let standingDay = st(lastKey);
+  // After a switch away from Agile, the days left will be on the new tariff, so price the 28 days'
+  // use at its rates (by time of day, which also suits Go and the like). Agile's future prices aren't
+  // known, so on Agile the past prices stay the guide.
+  const th = data.tariff_history || [], latest = th.length ? th[th.length - 1] : null;
+  let repriced = null;
+  if (latest && th.length > 1 && !/AGILE/i.test(latest.code)) {
+    const since = Date.parse(latest.from), slot = (ms) => { const d = new Date(ms); return d.getHours() * 60 + d.getMinutes(); };
+    const price = new Map();
+    for (const [ms, , p] of data.hh) if (ms >= since && p != null) price.set(slot(ms), p);
+    if (price.size) {
+      const counts = new Map();
+      for (const p of price.values()) counts.set(p, (counts.get(p) || 0) + 1);
+      const usual = [...counts.entries()].sort((x, y) => y[1] - x[1])[0][0]; // for times not yet seen on the new tariff
+      const winSet = new Set(win);
+      let e = 0;
+      for (const [ms, k] of data.hh) if (winSet.has(dayKey(new Date(ms)))) { const p = price.get(slot(ms)); e += k * (p == null ? usual : p); }
+      avgEnergy = e / win.length;
+      const newSt = Object.keys(data.standing_by_day).filter((k) => fromKey(k).getTime() + 86400000 > since).sort(); // days on the new tariff
+      if (newSt.length) standingDay = st(newSt[newSt.length - 1]);
+      repriced = { name: latest.name || latest.code, from: latest.from };
+    }
+  }
   let projected = actual + remaining * (avgEnergy + standingDay);
   // Weather: adjust the days left for how much colder or warmer the forecast is than the 28-day window.
   let weather = null;
@@ -2833,7 +2889,7 @@ function computeForecast(data, bill, wx) {
   const lastComplete = last.length >= lastLen - 1;
   const lastSamePoint = last.filter((k) => dayDiff(bill.prev, fromKey(k)) < covered).reduce((a, k) => a + cost(k), 0);
   const series = (list, from) => { let c = 0; return list.map((k) => { c += cost(k); return [dayDiff(from, fromKey(k)) + 1, c]; }); };
-  return { totalDays, lastLen, covered, remaining, actual, actualKwh, avgEnergy, winDays: win.length,
+  return { totalDays, lastLen, covered, remaining, actual, actualKwh, avgEnergy, repriced, winDays: win.length,
     winFrom: win[0], winTo: lastKey, standingDay, projected, weather, lastTotal, lastComplete, lastSamePoint,
     lastDays: last.length, lastKey, cur: series(cur, bill.start), lastSeries: series(last, bill.prev) };
 }
@@ -2919,7 +2975,8 @@ function renderForecast(f, bill) {
   const rows = [
     ["Method", "Actual so far, plus the average daily energy cost over the last 28 days with readings, plus the standing charge, for each day left" + (wa && wa.ok ? ", adjusted for the weather forecast" : "")],
     ["Readings used for the average", f.winDays + " days, " + fmt(fromKey(f.winFrom)) + " to " + fmt(fromKey(f.winTo))],
-    ["Average daily energy cost", pounds(f.avgEnergy) + " (before standing charge)"],
+    ["Average daily energy cost", pounds(f.avgEnergy) + " (before standing charge)" + (f.repriced ? ", with that use priced at " + f.repriced.name +
+      "'s rates, as you switched to it on " + new Date(f.repriced.from).toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "")],
     ["Standing charge", pence(f.standingDay) + " a day"],
     ["Actual so far", pounds(f.actual) + " over " + f.covered + " day" + (f.covered === 1 ? "" : "s")],
     ["Days left", f.remaining + " × " + pounds(f.avgEnergy + f.standingDay) + " = " + pounds(f.remaining * (f.avgEnergy + f.standingDay))],
