@@ -55,7 +55,7 @@ def fetch_slots(day):
         "period_to": end.strftime("%Y-%m-%dT%H:%MZ"),
         "page_size": 100,
     })
-    url = (f"https://api.octopus.energy/v1/products/{PRODUCT}/electricity-tariffs/"
+    url = (f"https://api.oegb-kraken.energy/v1/products/{PRODUCT}/electricity-tariffs/"
            f"{TARIFF}/standard-unit-rates/?{q}")
     slots = []
     for r in get_json(url).get("results", []):

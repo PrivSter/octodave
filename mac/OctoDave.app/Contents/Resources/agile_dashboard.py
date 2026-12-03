@@ -43,12 +43,11 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_NAME = "OctoDave"
-VERSION = "1.25.1"
+VERSION = "1.25.2"
 
-# Octopus documents api.octopus.energy as the API host. The account page's own
-# examples use api.oegb-kraken.energy, so that is kept as a fallback if the
-# first host can't be reached at all.
-API_HOSTS = ["https://api.octopus.energy", "https://api.oegb-kraken.energy"]
+# Octopus moved its API to api.oegb-kraken.energy (late 2026); the old address now answers 410 "This API
+# address has changed". The new one comes first; the old one is only tried if the new one can't be reached.
+API_HOSTS = ["https://api.oegb-kraken.energy", "https://api.octopus.energy"]
 
 CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".agile-dashboard")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
@@ -243,7 +242,10 @@ class Octopus:
 
     # -- transport ---------------------------------------------------------
 
-    def request(self, path_or_url, params=None, auth=True, method="GET", body=None, headers=None):
+    def request(self, path_or_url, params=None, auth=True, method="GET", body=None, headers=None, moved=False):
+        # Octopus's "next page" links can name either address: send them to the one in use.
+        if any(path_or_url.replace("http:", "https:", 1).startswith(h + "/") for h in API_HOSTS):
+            path_or_url = "/" + path_or_url.split("/", 3)[3]
         absolute = path_or_url.startswith("http")
         hosts = [None] if absolute else ([self.host] if self.host else API_HOSTS)
         last_err = None
@@ -279,8 +281,16 @@ class Octopus:
                 if e.code == 429:
                     raise ApiError("Octopus is limiting how often you can ask for data. Wait a few minutes "
                                    "and try again.", 429, "rate_limited")
-                detail = e.read().decode("utf-8", "replace")[:200]
-                raise ApiError("Octopus returned an error (HTTP %d). %s" % (e.code, detail), e.code)
+                detail = e.read().decode("utf-8", "replace")[:400]
+                if e.code == 410 and not moved:
+                    # "This API address has changed. Please use https://...": switch to that address (only ever
+                    # an Octopus one) and retry once.
+                    m = re.search(r"https://[A-Za-z0-9.-]+", detail)
+                    to = m.group(0).lower() if m else None
+                    if to in API_HOSTS and to != host:
+                        self.host = to
+                        return self.request(path_or_url, params, auth, method, body, headers, moved=True)
+                raise ApiError("Octopus returned an error (HTTP %d). %s" % (e.code, detail[:200]), e.code)
             except urllib.error.URLError as e:
                 if isinstance(e.reason, ssl.SSLError) or "CERTIFICATE" in str(e.reason).upper():
                     raise ApiError(SSL_HELP, None, "ssl")

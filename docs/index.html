@@ -499,7 +499,7 @@ details.workings dt { color: var(--muted); } details.workings dd { margin: 0; fo
         <button type="button" class="btn" id="editBtn">Change details</button>
         <button type="button" class="btn danger" id="forgetBtn">Forget my details</button>
       </span>
-      <span>OctoDave for iPhone 1.25.1</span>
+      <span>OctoDave for iPhone 1.25.2</span>
       <form id="csvForm" class="csv-form" hidden novalidate>
         <label for="f-csvfrom">Export from</label> <input id="f-csvfrom" type="date">
         <label for="f-csvto">to</label> <input id="f-csvto" type="date">
@@ -519,8 +519,10 @@ details.workings dt { color: var(--muted); } details.workings dd { margin: 0; fo
 // your details in this app's local storage. No server, no third parties.
 // ======================================================================
 
-const VERSION = "1.25.1";
-const API_HOSTS = ["https://api.octopus.energy", "https://api.oegb-kraken.energy"];
+const VERSION = "1.25.2";
+// Octopus moved its API to api.oegb-kraken.energy (late 2026); the old address now answers 410 "This API address
+// has changed". The new one comes first; the old one is only tried if the new one can't be reached at all.
+const API_HOSTS = ["https://api.oegb-kraken.energy", "https://api.octopus.energy"];
 const STORE = "octodave.v1.";
 const DIST_TO_GSP = { "10": "_A", "11": "_B", "12": "_C", "13": "_D", "14": "_E", "15": "_F", "16": "_G",
   "17": "_P", "18": "_N", "19": "_J", "20": "_H", "21": "_K", "22": "_L", "23": "_M" };
@@ -580,6 +582,9 @@ class Octopus {
   async request(pathOrUrl, o) {
     o = o || {};
     const auth = o.auth !== false;
+    // Octopus's "next page" links can name either address: send them to the one in use.
+    const own = API_HOSTS.find((h) => pathOrUrl.replace(/^http:/, "https:").startsWith(h + "/"));
+    if (own) pathOrUrl = pathOrUrl.replace(/^https?:\/\/[^/]+/, "");
     const absolute = /^https?:/.test(pathOrUrl);
     const hosts = absolute ? [null] : (this.host ? [this.host] : API_HOSTS);
     let lastErr = null;
@@ -601,7 +606,13 @@ class Octopus {
         throw new ApiError("Octopus couldn't find that. Check the MPAN, meter serial number and account number.", 404, "not_found");
       if (r.status === 429)
         throw new ApiError("Octopus is limiting how often you can ask for data. Wait a few minutes and try again.", 429, "rate_limited");
-      let detail = ""; try { detail = (await r.text()).slice(0, 200); } catch (e) { /* ignore */ }
+      let detail = ""; try { detail = (await r.text()).slice(0, 400); } catch (e) { /* ignore */ }
+      if (r.status === 410 && !o.moved) {
+        // "This API address has changed. Please use https://…": switch to that address (only ever an Octopus one) and retry once.
+        const m = detail.match(/https:\/\/[a-z0-9.-]+/i), to = m && API_HOSTS.find((h) => h === m[0].toLowerCase());
+        if (to && to !== host) { this.host = to; return this.request(pathOrUrl, Object.assign({}, o, { moved: true })); }
+      }
+      detail = detail.slice(0, 200);
       throw new ApiError("Octopus returned an error (HTTP " + r.status + "). " + detail, r.status);
     }
     const why = lastErr && lastErr.name === "AbortError" ? "it took too long to answer" : "no connection";
